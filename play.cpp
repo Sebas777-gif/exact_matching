@@ -1,3 +1,4 @@
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -17,6 +18,7 @@ int main(int argc, char** argv) {
               << " [--incremental [--samples k] [--seed n] [--no-skip]"
               << " [--bound lipschitz|variation|barbox|both]]"
               << " [--distance [--max-candidates k] [--split-depth d] [--level-lines l]]"
+              << " [--a0-grades FILE] [--target VALUE] [--threshold-F] [--no-filter]"
               << " (each file .scc, .scc_k, .minpres_k, .sccsum, or .bif)"
               << std::endl;
     std::exit(1);
@@ -35,6 +37,9 @@ int main(int argc, char** argv) {
   long split_depth = 0;
   long level_lines = 0;
   int homology_dim = 0;
+  std::string a0_grades_file;
+  std::optional<double> target;
+  bool threshold_F = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -42,6 +47,12 @@ int main(int argc, char** argv) {
       preprocess = false;
     } else if (arg == "--a0-only") {
       evaluate = false;
+    } else if (arg == "--no-filter") {
+      // Evaluate F in exact arithmetic throughout (no interval filter).
+      matching::use_filter = false;
+    } else if (arg == "--threshold-F") {
+      // Evaluate F at A0 vertices only where it exceeds the current maximum.
+      threshold_F = true;
     } else if (arg == "--incremental") {
       incremental = true;
     } else if (arg == "--no-skip") {
@@ -77,6 +88,17 @@ int main(int argc, char** argv) {
       (arg == "--samples" ? samples : arg == "--seed" ? seed
        : arg == "--max-candidates" ? max_candidates
        : arg == "--split-depth" ? split_depth : level_lines) = value;
+    } else if (arg == "--a0-grades" || arg == "--target") {
+      // --a0-grades FILE: lines "x y"; only their dual segments form A0 (both
+      // strips), F is still evaluated on the whole modules: a lower bound.
+      // --target VALUE: stop at the first slice with F >= VALUE.
+      if (i + 1 >= argc) {
+        std::cerr << arg << " needs an argument" << std::endl;
+        std::exit(1);
+      }
+      if (arg == "--target") target = std::stod(argv[++i]);
+      else a0_grades_file = argv[++i];
+      incremental = true;
     } else if (arg == "--dim") {
       if (i + 1 >= argc) {
         std::cerr << "--dim needs an integer" << std::endl;
@@ -118,7 +140,32 @@ int main(int argc, char** argv) {
   // Flat strip: slices y = s x + t with 0 <= s <= 1.
   // Steep strip: slices x = s y + t with 0 <= s <= 1, i.e. the flat strip
   // of the modules with x and y swapped.
+  std::vector<matching::Grade2> only_grades;
+  if (!a0_grades_file.empty()) {
+    std::ifstream in(a0_grades_file);
+    if (!in) {
+      std::cerr << "cannot open " << a0_grades_file << std::endl;
+      std::exit(1);
+    }
+    for (double x, y; in >> x >> y;) only_grades.push_back(matching::Grade2{matching::FT(x), matching::FT(y)});
+    if (only_grades.empty()) {
+      std::cerr << a0_grades_file << " has no grades" << std::endl;
+      std::exit(1);
+    }
+    if (distance) {
+      std::cerr << "--a0-grades gives a lower bound only; it cannot be combined with --distance"
+                << std::endl;
+      std::exit(1);
+    }
+  }
+
   matching::Arrangement_2 flat, steep;
+  if (!only_grades.empty()) {
+    // The full arrangement is not needed (and can be huge); report the restricted one.
+    std::cout << "A0 restricted to " << only_grades.size() << " grades from " << a0_grades_file
+              << std::endl;
+    evaluate = true;
+  } else {
   const std::size_t nlines = matching::build_arrangement_A(flat, modules[0], modules[1]);
   matching::build_arrangement_A(steep, matching::swapped_module(modules[0]),
                                 matching::swapped_module(modules[1]));
@@ -135,6 +182,7 @@ int main(int argc, char** argv) {
             << flat.number_of_vertices() + steep.number_of_vertices() << " vertices, "
             << flat.number_of_edges() + steep.number_of_edges() << " edges, and "
             << flat.number_of_faces() + steep.number_of_faces() << " faces" << std::endl;
+  }
   if (!evaluate) return 0;
 
   // Exact value as a fraction ("3/2"), then a decimal; "inf" for infinity.
@@ -156,6 +204,9 @@ int main(int argc, char** argv) {
     options.max_candidates = max_candidates;
     options.split_depth = split_depth;
     options.level_lines = level_lines;
+    options.only_grades = only_grades;
+    options.threshold_F = threshold_F || !only_grades.empty();
+    if (target) options.target = matching::FT(*target);
     const matching::IncrementalResult result =
         matching::incremental_max_F(modules[0], modules[1], options);
 
@@ -178,6 +229,7 @@ int main(int argc, char** argv) {
     }
     const std::size_t evaluations = result.flat.samples + result.flat.evaluations
         + result.steep.samples + result.steep.evaluations;
+    if (only_grades.empty()) {
     std::cout << "F evaluations: " << evaluations << " (A0 has " << a0_vertices
               << " vertices)" << std::endl;
     // Evaluating F at every A0 vertex is the brute force; this is what the
@@ -185,7 +237,12 @@ int main(int argc, char** argv) {
     const double pruned = a0_vertices ? 100.0 * (1.0 - double(evaluations) / a0_vertices) : 0.0;
     std::cout << "Pruned: " << std::fixed << std::setprecision(1) << pruned << std::defaultfloat
               << std::setprecision(6) << "% of the A0 vertex evaluations avoided" << std::endl;
+    } else
+      std::cout << "F evaluations: " << evaluations << " (restricted A0)" << std::endl;
     std::cout << "Max F on A0 vertices: " << format(result.a0_max) << std::endl;
+    if (target)
+      std::cout << "Target " << *target << (result.target_reached ? " reached" : " not reached")
+                << std::endl;
     if (distance) {
       const matching::LocalStats& L = result.local;
       std::cout << "Local phase: " << L.red_faces << " red faces, " << L.candidates

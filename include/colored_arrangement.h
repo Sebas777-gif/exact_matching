@@ -67,6 +67,18 @@ inline FT max_abs_x(const Module& M, const Module& N) {
   return X;
 }
 
+// F at a vertex during the A0 phase. With threshold_F (set by
+// incremental_max_F from IncrementalOptions::threshold_F), values at most
+// delta are replaced by delta (F_above): stored vertex values only serve as
+// upper bounds and to raise delta, so this is safe, and much cheaper when the
+// barcodes have many short bars.
+inline bool threshold_F = false;
+
+inline std::optional<FT> F_at(const Module& M, const Module& N, const Point_2& p,
+                              const FT& delta) {
+  return threshold_F ? F_above(M, N, p.x(), p.y(), delta) : F(M, N, p.x(), p.y());
+}
+
 // Inserts the quadrilateral with corners (0, t0_min), (1, t1_min),
 // (1, t1_max), (0, t0_max) into an empty arrangement and colors its
 // interior red and the outer face green.
@@ -109,7 +121,7 @@ inline std::size_t build_initial_quadrilateral(Colored_arrangement& arr,
       ++red;
     }
   for (auto v = arr.vertices_begin(); v != arr.vertices_end(); ++v) {
-    std::optional<FT> Fv = F(M, N, v->point().x(), v->point().y());
+    std::optional<FT> Fv = F_at(M, N, v->point(), delta);
     v->set_data(Fv);
     delta = std::max(delta, *Fv);
   }
@@ -270,7 +282,7 @@ class Coloring_observer : public CGAL::Arr_observer<Colored_arrangement> {
         return;
       }
     }
-    v->set_data(F(M_, N_, v->point().x(), v->point().y()));
+    v->set_data(F_at(M_, N_, v->point(), delta_));
     ++evaluations;
   }
 
@@ -528,14 +540,16 @@ inline Point_2 random_a0_vertex(const std::vector<Grade2>& grades, std::mt19937&
 // F is infinite on every slice or on none. A sampled vertex is evaluated
 // again if the insertion reaches it later.
 inline bool sample_delta(const Module& M, const Module& N, std::size_t k, std::mt19937& rng,
-                         FT& delta, std::vector<Sample>& samples, StripStats& stats) {
+                         FT& delta, std::vector<Sample>& samples, StripStats& stats,
+                         const std::vector<Grade2>* only = nullptr) {
   std::set<Grade2> grade_set;
-  collect_grades(M, N, grade_set);
+  if (only) grade_set.insert(only->begin(), only->end());
+  else collect_grades(M, N, grade_set);
   if (grade_set.empty()) return true;
   const std::vector<Grade2> grades(grade_set.begin(), grade_set.end());
   for (std::size_t i = 0; i < k; i++) {
     const Point_2 p = random_a0_vertex(grades, rng);
-    const std::optional<FT> f = F(M, N, p.x(), p.y());
+    const std::optional<FT> f = F_at(M, N, p, delta);
     ++stats.samples;
     if (!f) return false;
     delta = std::max(delta, *f);
@@ -552,7 +566,9 @@ inline bool sample_delta(const Module& M, const Module& N, std::size_t k, std::m
 inline void insert_strip(Colored_arrangement& arr, const Module& M, const Module& N,
                          std::mt19937& rng, FT& delta, StripStats& stats,
                          const std::vector<Sample>* samples = nullptr,
-                         FaceBound bound = FaceBound::both) {
+                         FaceBound bound = FaceBound::both,
+                         const std::vector<Grade2>* only = nullptr,
+                         const std::optional<FT>& target = std::nullopt) {
   build_initial_quadrilateral(arr, M, N, delta);
   stats.evaluations = arr.number_of_vertices();  // the corners
 
@@ -560,11 +576,15 @@ inline void insert_strip(Colored_arrangement& arr, const Module& M, const Module
   Coloring_observer obs(arr, M, N, delta, samples, bound);
 
   std::set<Grade2> grades;
-  collect_grades(M, N, grades);
+  if (only) grades.insert(only->begin(), only->end());
+  else collect_grades(M, N, grades);
   std::vector<Segment_2> segments;
   for (const Grade2& g : grades) segments.push_back(dual_segment_of_grade(g));
   std::shuffle(segments.begin(), segments.end(), rng);
-  for (const Segment_2& seg : segments) insert_segment(arr, obs, seg, delta);
+  for (const Segment_2& seg : segments) {
+    if (target && delta >= *target) break;   // a slice with F >= target was found
+    insert_segment(arr, obs, seg, delta);
+  }
 
   stats.segments = segments.size();
   stats.evaluations += obs.evaluations;
@@ -1247,6 +1267,17 @@ struct IncrementalOptions {
   std::size_t max_candidates = 500;    // local phase: skip faces with more candidates
   std::size_t split_depth = 0;         // local phase: split such faces up to this depth first
   std::size_t level_lines = 0;         // local phase: certify via at most this many level lines (0: off)
+  // Restrict A0 to the dual segments of these grades (flat-strip coordinates;
+  // the steep strip uses them swapped). F is still evaluated on the whole
+  // modules, so the result is a lower bound on the matching distance: the
+  // maximum of F over the vertices of this smaller arrangement (and the corners
+  // of the initial quadrilaterals). Empty: all grades, as usual.
+  std::vector<Grade2> only_grades;
+  // Stop as soon as some slice has F >= target (then a0_max >= target).
+  std::optional<FT> target;
+  // Evaluate F at A0 vertices only above the current maximum (F_at). The
+  // results are the same; the local phase always evaluates F exactly.
+  bool threshold_F = false;
 };
 
 struct IncrementalResult {
@@ -1257,6 +1288,7 @@ struct IncrementalResult {
   std::optional<FT> distance;
   StripStats flat, steep;
   LocalStats local;
+  bool target_reached = false;   // with options.target: a slice with F >= target was found
 };
 
 // The maximum of F over the A0 vertices of both strips, computed with the
@@ -1268,24 +1300,40 @@ struct IncrementalResult {
 inline IncrementalResult incremental_max_F(const Module& M, const Module& N,
                                            const IncrementalOptions& options = IncrementalOptions()) {
   IncrementalResult result;
+  threshold_F = options.threshold_F;
   const Module M_swap = swapped_module(M), N_swap = swapped_module(N);
   std::mt19937 rng(options.seed);
   FT delta(0);
+  const bool restricted = !options.only_grades.empty();
+  std::vector<Grade2> only_swap;
+  for (const Grade2& g : options.only_grades) only_swap.push_back(Grade2{g.y, g.x});
+  const std::vector<Grade2>* only_flat = restricted ? &options.only_grades : nullptr;
+  const std::vector<Grade2>* only_steep = restricted ? &only_swap : nullptr;
+  auto reached = [&] { return options.target && delta >= *options.target; };
   // The first sample also decides whether F is infinite (everywhere).
   std::vector<Sample> flat_samples, steep_samples;
   if (!sample_delta(M, N, std::max<std::size_t>(1, (options.samples + 1) / 2), rng, delta,
-                    flat_samples, result.flat))
+                    flat_samples, result.flat, only_flat)) {
+    result.target_reached = bool(options.target);   // F is infinite
     return result;
-  sample_delta(M_swap, N_swap, options.samples / 2, rng, delta, steep_samples, result.steep);
+  }
+  sample_delta(M_swap, N_swap, options.samples / 2, rng, delta, steep_samples, result.steep,
+               only_steep);
 
   Colored_arrangement flat, steep;
-  insert_strip(flat, M, N, rng, delta, result.flat,
-               options.skip_covered ? &flat_samples : nullptr, options.bound);
-  insert_strip(steep, M_swap, N_swap, rng, delta, result.steep,
-               options.skip_covered ? &steep_samples : nullptr, options.bound);
+  if (!reached())
+    insert_strip(flat, M, N, rng, delta, result.flat,
+                 options.skip_covered ? &flat_samples : nullptr, options.bound, only_flat,
+                 options.target);
+  if (!reached())
+    insert_strip(steep, M_swap, N_swap, rng, delta, result.steep,
+                 options.skip_covered ? &steep_samples : nullptr, options.bound, only_steep,
+                 options.target);
   result.a0_max = delta;
+  result.target_reached = reached();
 
-  if (options.local_phase) {
+  threshold_F = false;
+  if (options.local_phase && !result.target_reached && !restricted) {
     local_phase(flat, M, N, delta, options.max_candidates, result.local, options.split_depth,
                 options.level_lines);
     local_phase(steep, M_swap, N_swap, delta, options.max_candidates, result.local,
