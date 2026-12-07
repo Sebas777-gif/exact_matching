@@ -13,6 +13,8 @@
  *   --samples N       otherwise test N random morphisms (default 20000), not exact
  *   --threads T       threads for the Hom computations (default 1)
  *   --alg optimised|full_restriction|hom_exactness   Hom algorithm (default optimised)
+ *   --loss K          when sampling fails, score the first K samples by their
+ *                     triangle loss (see below) and report the best bound (default 0)
  *
  *   interleave_decide --batch JOBS [options]
  * runs many decisions in one process. Each line of JOBS is
@@ -39,6 +41,16 @@
  * precompute the normal forms of G_k(eps) o F_i and F_i(eps) o G_k once, enumerate
  * the smaller side in Gray-code order, and solve a linear system for the other.
  *
+ * Triangle loss (--loss; after Olave-Munch, arXiv 2601.09034). For natural maps f, g
+ * that do not interleave, let V be the smallest delta with
+ *     sigma_delta o (g(eps) o f - eta_A^{2 eps}) = 0  and  the same for B.
+ * Then (sigma_{V/2} o f, sigma_{V/2} o g) is an (eps + V/2)-interleaving, so
+ * d_I <= eps + V/2. In sampling mode, for each of the first K samples x, y is
+ * chosen by partial elimination (as many equations as possible satisfied) and
+ * eps + V/2 is computed; the smallest bound is checked as an explicit
+ * interleaving and reported as a 7th column ("inf" if none; also "inf" in exact
+ * mode, where a negative answer is a proof anyway).
+ *
  * Certificate format: lines "f COL ROW" (domain generator COL of A maps with
  * coefficient 1 to generator ROW of B) and "g COL ROW", generators numbered in
  * the order of the input files.
@@ -50,6 +62,7 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <iostream>
@@ -107,6 +120,34 @@ static bool solve(const std::vector<Bits>& cols, const Bits& rhs, std::vector<ch
     return true;
 }
 
+/* As solve, but always returns a y: the pivots that can be cleared from rhs are,
+ * the others stay (a greedy partial solution). */
+static void solve_partial(const std::vector<Bits>& cols, const Bits& rhs, std::vector<char>& y) {
+    const std::size_t n = cols.size(), words = (n + 63) / 64;
+    std::vector<Bits> red, comb;
+    std::vector<long> piv;
+    for (std::size_t k = 0; k < n; ++k) {
+        Bits v = cols[k], c(words, 0);
+        c[k / 64] |= std::uint64_t(1) << (k % 64);
+        for (long p; (p = top_bit(v)) >= 0;) {
+            auto it = std::find(piv.begin(), piv.end(), p);
+            if (it == piv.end()) break;
+            const std::size_t j = it - piv.begin();
+            xor_into(v, red[j]); xor_into(c, comb[j]);
+        }
+        const long p = top_bit(v);
+        if (p >= 0) { red.push_back(std::move(v)); comb.push_back(std::move(c)); piv.push_back(p); }
+    }
+    std::vector<std::size_t> order(piv.size());
+    for (std::size_t j = 0; j < order.size(); ++j) order[j] = j;
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return piv[a] > piv[b]; });
+    Bits v = rhs, c(words, 0);
+    for (std::size_t j : order)
+        if ((v[piv[j] / 64] >> (piv[j] % 64)) & 1) { xor_into(v, red[j]); xor_into(c, comb[j]); }
+    y.assign(n, 0);
+    for (std::size_t k = 0; k < n; ++k) y[k] = (c[k / 64] >> (k % 64)) & 1;
+}
+
 /* Normal forms of a family of maps with common domain and target, as bit vectors
  * of length `bits` placed at bit offset `offset`. */
 static std::vector<Bits> normal_forms(const std::vector<Hom>& maps, std::size_t offset,
@@ -129,6 +170,7 @@ static std::size_t coeff_rows(const ModPtr& d, const ModPtr& t) {
 
 struct Options {
     int max_enum = 20, threads = 1;
+    long loss = 0;              // samples scored by their triangle loss
     long samples = 20000;
     double nudge = 0;           // decide at eps + nudge, report eps
     HomAlgorithm alg = HomAlgorithm::optimised;
@@ -138,6 +180,7 @@ struct Decision {
     bool found = false, exact = true;
     std::size_t hf = 0, hg = 0;
     Matrix f, g;                              // certificate lifts when found
+    double loss_bound = std::numeric_limits<double>::infinity();   // best eps + V/2
 };
 
 static ModPtr shifted(const ModPtr& m, double eps) {
@@ -152,6 +195,62 @@ static Matrix sum_lifts(const std::vector<Hom>& basis, const std::vector<char>& 
     for (std::size_t i = 0; i < basis.size(); ++i)
         if (coef[i]) acc = acc + basis[i];
     return acc.generator_lift();
+}
+
+static Hom sum_homs(const std::vector<Hom>& basis, const std::vector<char>& coef,
+                    const ModPtr& domain, const ModPtr& target) {
+    Hom acc = Hom::zero(domain, target);
+    for (std::size_t i = 0; i < basis.size(); ++i)
+        if (coef[i]) acc = acc + basis[i];
+    return acc;
+}
+
+static bool is_zero_map(const Hom& h, const ModPtr& domain, const ModPtr& target) {
+    const std::size_t words = (coeff_rows(domain, target) + 63) / 64 + 1;
+    return is_zero(normal_forms({h}, 0, words)[0]);
+}
+
+/* The smallest delta >= 0 with sigma_delta o h = 0, for h: D -> T (T a shift of D's
+ * module); infinity if none. h(generator j) at grade g_j of T vanishes exactly when
+ * the relations of T at grade g_j + delta(1, 1) span it, so delta can only be
+ * max(r - g_j) over a relation grade r of T. Binary search: vanishing is monotone. */
+static double vanishing_time(const Hom& h, const ModPtr& D, const ModPtr& T) {
+    if (is_zero_map(h, D, T)) return 0;
+    std::vector<double> c;
+    for (const auto& g : D->presentation().row_degrees)
+        for (const auto& r : T->presentation().col_degrees) {
+            const double d = std::max(r[0] - g[0], r[1] - g[1]);
+            if (d > 0) c.push_back(d);
+        }
+    std::sort(c.begin(), c.end());
+    c.erase(std::unique(c.begin(), c.end()), c.end());
+    auto dies = [&](double d) {
+        const Hom s = Hom::canonical_shift(T, epsilon_diagonal(T->presentation(), d));
+        return is_zero_map(h.compose(s), D, s.target());
+    };
+    if (c.empty() || !dies(c.back())) return std::numeric_limits<double>::infinity();
+    std::size_t lo = 0, hi = c.size() - 1;
+    while (lo < hi) {
+        const std::size_t m = (lo + hi) / 2;
+        if (dies(c[m])) hi = m; else lo = m + 1;
+    }
+    return c[lo];
+}
+
+/* Do f: A -> B(e) and g: B -> A(e) (given by their lifts) form an e-interleaving? */
+static bool interleaves(const ModPtr& A, const ModPtr& B, double e, const Matrix& fl,
+                        const Matrix& gl) {
+    auto Ae = shifted(A, e), Be = shifted(B, e), A2 = shifted(A, 2 * e), B2 = shifted(B, 2 * e);
+    const auto amount = epsilon_diagonal(A->presentation(), e);
+    const auto amount2 = epsilon_diagonal(A->presentation(), 2 * e);
+    Hom f(A, Be, fl), g(B, Ae, gl);
+    Matrix gs = gl, fs = fl;
+    gs.shift(amount); fs.shift(amount);
+    const Hom gfa = f.compose(Hom(Be, A2, std::move(gs)));
+    const Hom fgb = g.compose(Hom(Ae, B2, std::move(fs)));
+    const Hom ida(A, A2, canonical_shift_lift(A->presentation(), amount2));
+    const Hom idb(B, B2, canonical_shift_lift(B->presentation(), amount2));
+    return is_zero_map(gfa + ida, A, A2) && is_zero_map(fgb + idb, B, B2);
 }
 
 static Decision decide(const ModPtr& A, const ModPtr& B, double eps, const Options& o) {
@@ -215,6 +314,7 @@ static Decision decide(const ModPtr& A, const ModPtr& B, double eps, const Optio
     }
     d.exact = false;
     std::mt19937_64 rng(12345);
+    std::vector<std::vector<char>> scored;    // (x, y) of the first o.loss samples
     for (long t = 0; t < o.samples; ++t) {
         for (auto& c : cols) std::fill(c.begin(), c.end(), 0);
         for (std::size_t e = 0; e < he; ++e) {
@@ -222,6 +322,39 @@ static Decision decide(const ModPtr& A, const ModPtr& B, double eps, const Optio
             if (x[e]) for (std::size_t s = 0; s < hs; ++s) xor_into(cols[s], Tt[e][s]);
         }
         if (found_at()) return d;
+        if (t < o.loss) {
+            std::vector<char> yy;
+            solve_partial(cols, rhs, yy);
+            std::vector<char> xy(x);
+            xy.insert(xy.end(), yy.begin(), yy.end());
+            scored.push_back(std::move(xy));
+        }
+    }
+    // Triangle loss of the scored samples (only reached if sampling failed).
+    double best_v = std::numeric_limits<double>::infinity();
+    std::vector<char> best_xf, best_yg;
+    for (const auto& xy : scored) {
+        const std::vector<char> xe(xy.begin(), xy.begin() + he), ys(xy.begin() + he, xy.end());
+        const auto& xf = enum_f ? xe : ys;
+        const auto& yg = enum_f ? ys : xe;
+        const Hom f = sum_homs(F, xf, A, Be), g = sum_homs(G, yg, B, Ae);
+        Matrix gl = g.generator_lift(), fl = f.generator_lift();
+        gl.shift(amount); fl.shift(amount);
+        const Hom ha = f.compose(Hom(Be, A2, std::move(gl))) + PA.back();
+        const Hom hb = g.compose(Hom(Ae, B2, std::move(fl))) + QB.back();
+        const double va = vanishing_time(ha, A, A2);
+        if (va >= best_v) continue;
+        const double v = std::max(va, vanishing_time(hb, B, B2));
+        if (v < best_v) { best_v = v; best_xf = xf; best_yg = yg; }
+    }
+    if (best_v < std::numeric_limits<double>::infinity()) {
+        // (sigma_{V/2} f, sigma_{V/2} g) at e = eps + V/2: check it explicitly.
+        const double e = eps + best_v / 2;
+        const Hom f = sum_homs(F, best_xf, A, Be), g = sum_homs(G, best_yg, B, Ae);
+        const Hom fe = f.compose(Hom::canonical_shift(Be, epsilon_diagonal(Be->presentation(), best_v / 2)));
+        const Hom ge = g.compose(Hom::canonical_shift(Ae, epsilon_diagonal(Ae->presentation(), best_v / 2)));
+        if (interleaves(A, B, e, fe.generator_lift(), ge.generator_lift())) d.loss_bound = e;
+        else std::cerr << "warning: loss bound " << e << " failed the explicit check\n";
     }
     return d;
 }
@@ -249,7 +382,7 @@ static void run_job(const ModPtr& A, const ModPtr& B, const std::vector<double>&
         Decision d = decide(A, B, e + o.nudge, o);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
         std::cout << prefix << e << ' ' << d.found << ' ' << d.exact << ' ' << d.hf << ' ' << d.hg
-                  << ' ' << s << '\n';
+                  << ' ' << s << ' ' << d.loss_bound << '\n';
         return d;
     };
     if (!search) {
@@ -341,6 +474,7 @@ int main(int argc, char** argv) {
             if (a == "--max-enum") o.max_enum = std::stoi(argv[++i]);
             else if (a == "--samples") o.samples = std::stol(argv[++i]);
             else if (a == "--threads") o.threads = std::stoi(argv[++i]);
+            else if (a == "--loss") o.loss = std::stol(argv[++i]);
         }
         return batch(argv[2], o);
     }
@@ -360,6 +494,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-enum") o.max_enum = std::stoi(argv[++i]);
         else if (a == "--samples") o.samples = std::stol(argv[++i]);
         else if (a == "--threads") o.threads = std::stoi(argv[++i]);
+        else if (a == "--loss") o.loss = std::stol(argv[++i]);
         else if (a == "--alg") {
             std::string n = argv[++i];
             o.alg = n == "full_restriction" ? HomAlgorithm::full_restriction
@@ -373,7 +508,7 @@ int main(int argc, char** argv) {
         Decision d = decide(A, B, e, o);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
         std::cout << e << ' ' << d.found << ' ' << d.exact << ' ' << d.hf << ' ' << d.hg << ' ' << s
-                  << std::endl;
+                  << ' ' << d.loss_bound << std::endl;
         return d;
     };
     if (!search) {
