@@ -52,6 +52,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -317,9 +318,14 @@ static int batch(const std::string& jobs, const Options& o) {
         int search;
         ls >> a >> b >> cert >> search;
         std::vector<double> eps;
-        for (double e; ls >> e;) eps.push_back(e);
+        // std::stod, not ls >> e: streams do not parse "inf" (hi = inf for
+        // free summands), and stopped there silently.
+        for (std::string w; ls >> w;) eps.push_back(std::stod(w));
         const std::string prefix = std::to_string(job) + ' ';
         if (search == 2) {        // eps = {lo, hi, nudge}: candidates computed here
+            if (eps.size() != 3)
+                throw std::runtime_error("batch job " + std::to_string(job)
+                                         + ": mode 2 needs lo hi nudge");
             const double nudge = eps[2];
             Options on = o;
             on.nudge = nudge;
@@ -327,7 +333,9 @@ static int batch(const std::string& jobs, const Options& o) {
                     cert == "-" ? "" : cert, on, prefix);
         } else
             run_job(get(a), get(b), eps, search, cert == "-" ? "" : cert, o, prefix);
-        std::cout << job << " done\n";
+        // Flushed per job: a caller with a deadline kills the tool and keeps the jobs
+        // that printed "done" (their certificates are written by then).
+        std::cout << job << " done" << std::endl;
     }
     std::cout.flush();
     return 0;
