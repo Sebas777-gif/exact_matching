@@ -38,6 +38,9 @@ cmake -S interleaving -B interleaving/build && cmake --build interleaving/build 
 - `include/colored_arrangement.h`: red/green incremental insertion, face
   bounds, local phase. `include/bar_box_bound.h`: the bar-box bound.
 - `bench.py`: regression and benchmark sets (`python3 bench.py -h`).
+- `interleave_bench.py`: the same for the interleaving bracket (`finite`,
+  `random`); same results-file format, resume, and `--results`/`--fresh`.
+  `--dim 1` writes `tests/interleaving_*_dim1.txt`, separate from the H0 files.
 - `interleaving/`: C++ decision tool for interleavings of summand pairs
   (`interleave_decide`, batch mode) on grlina.
 - `notes/<topic>/`: write-ups (LaTeX) and experiment scripts per topic;
